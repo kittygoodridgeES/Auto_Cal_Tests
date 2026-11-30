@@ -2255,22 +2255,31 @@ def run1_worker(ctx: WorkerContext):
         ctx.log("Running analysis on side A data")
         la = LinearAnalysis(ctx.logger, ctx.selection.log_folder, csv_path)
         fit, adjustments = la.run_analysis()
+
         manual_req, shift = adjustments[0], adjustments[1]
         ctx.values["mmum"] = fit["gradient"]
         ctx.values["y_int"] = fit["intercept"]
         ctx.values["manual_adj_req"] = manual_req
         ctx.values["manual_ajd_instr"] = shift
-        
+
+        if ctx.values["mmum"] < 0:
+            ctx.log("MM/UM value is negative implying camera is not focussed or piezo is moving in the wrong direction")
+            manual_req = True
+            shift = "Check piezo is moving in the correct direction and the camera is in focus"
         
         if ctx.values["manual_adj_req"]:
-            shift = ctx.values["manual_ajd_instr"]
             if shift is None:
                 ctx.logger.warning("Spring replacement required - the next run can't use "
                                    "this fit for its drop-in position")
-            else:
+            elif isinstance(shift, float):
                 # The head shift moves the line by the same amount (check the sign)
                 y_int_after = fit["intercept"] + float(shift)
                 ctx.values["manual_adj_new_drop_in"] = fit["gradient"] * cutter.DROP_IN_AIM + y_int_after
+            else:
+                #mmum negative display note
+                ctx.log("Adjustment instructions are to check piezo")
+                ctx.values["manual_ajd_instr"] = shift
+                
 
         ctx.log(f"Analysis complete: gradient {fit['gradient']}, intercept {fit['intercept']}, "
                 f"manual adjustment required: {adjustments[0]}")
@@ -2391,7 +2400,7 @@ def manual_adjust_text(ctx: WorkerContext):
     if instruction is None:
         instructions = "Replace the spring: Spring has been overstretched and can no longer keep head in acceptable range"
         ctx.log(f"Manual Adjustment Instructions: {instructions}")
-    else:
+    elif isinstance(instruction, float):
         value = float(instruction)
         distance = round(abs(value), 1)
         turns = _calc_turns(distance)
@@ -2404,6 +2413,8 @@ def manual_adjust_text(ctx: WorkerContext):
         instructions = f"Please shift the head {direction}WARDS by approx. {turns} turns \n \n {append}"
         ctx.log(f"Requested to move the head {direction}WARDS by {round(distance, 2)}mm, which is approx. {turns} turns")
         ctx.log(f"Manual Adjustment Instructions: {instructions}")
+    else:
+        instructions = f"Please check the piezo is moving in the correct direction\n and the camera is focussed"
 
     return (f"A manual adjustment is required before continuing:\n\n{instructions}\n\n"
             "Press Next when the adjustment is done.")
