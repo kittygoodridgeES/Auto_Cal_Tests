@@ -68,6 +68,7 @@ def append_maintenance_narrative(adjustment: str, magnitude: float):
 length_change = None
 
 #load .env file
+env_path = Path(gen.ENV_PATH)
 dotenv.load_dotenv()
 
 #import yaml file for config
@@ -650,6 +651,7 @@ class WizardApp(tk.Tk):
                     self._api.command("stop")
 
         self._post_calibration_record()
+        self._post_to_old_db()
 
         self.after(25, self._wait_for_threads, 0)
 
@@ -662,6 +664,55 @@ class WizardApp(tk.Tk):
             logger.warning(f"Image not found, not attached to the record: {path}")
             return None
         return path.read_bytes()
+    
+    
+    def connect_to_database(self):
+        con = psycopg2.connect(
+
+            user=str(os.getenv("DB_USER")),
+            password= str(os.getenv("DB_PASSWORD")),
+            host= (os.getenv("DB_HOST")),
+            hostaddr= str(os.getenv("DB_HOST")),
+            port= os.getenv("DB_PORT"),
+            database= str(os.getenv("DB_DATABASE"))
+
+            )
+
+        con.autocommit = True
+        return con
+
+    def _post_to_old_db(self):
+        sel, v = self.selection, self.values
+        sidea = None
+        sepgws = None
+        img_1 = self.read_image_bytes(latest_groove_plot(sel.log_folder), self.logger)   # or sel.log_folder   
+        linearreg = psycopg2.Binary(img_1) if img_1 is not None else None
+        img_2 = self.read_image_bytes(f"{sel.log_folder}/groove_width_validation.png", self.logger)
+        sideb = psycopg2.Binary(img_2) if img_2 is not None else None
+
+        try:
+            con = self.connect_to_database()
+            cursor = con.cursor()
+            query = """
+                INSERT INTO "autoCalibrationValues"
+                (slot, mmum, defaultweight, defaultpiezoposition, sidea, sideb, linearreg, sepgws, pass_fail)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """
+            cursor.execute(query, (sel.machine_id, 
+                                    v.get("mmum"), 
+                                    v.get("default_headweight"), 
+                                    v.get("default_piezo_position"), 
+                                    psycopg2.Binary(sidea) if sidea is not None else None,
+                                    psycopg2.Binary(sideb) if sideb is not None else None,
+                                    psycopg2.Binary(linearreg) if linearreg is not None else None,
+                                    psycopg2.Binary(sepgws) if sepgws is not None else None,
+                                    v.get("validation_result")
+                                    ))
+            con.commit()
+        except Exception as e:
+            self.logger.error(f"Error updating original database: {e}")
+        return
+
     
     def _post_calibration_record(self):
         """Post one row to the calibration table, but only once the machine has been selected."""
