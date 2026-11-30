@@ -2414,7 +2414,8 @@ def manual_adjust_text(ctx: WorkerContext):
         ctx.log(f"Requested to move the head {direction}WARDS by {round(distance, 2)}mm, which is approx. {turns} turns")
         ctx.log(f"Manual Adjustment Instructions: {instructions}")
     else:
-        instructions = f"Please check the piezo is moving in the correct direction\n and the camera is focussed"
+        instructions = f"Please check the piezo is moving in the correct direction,\n it is not jammed and the camera is focussed"
+        append_maintenance_narrative(f"Negative mmum recorded - check piezo")
 
     return (f"A manual adjustment is required before continuing:\n\n{instructions}\n\n"
             "Press Next when the adjustment is done.")
