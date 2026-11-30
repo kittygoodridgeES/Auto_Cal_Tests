@@ -37,5 +37,4 @@ CALIBRATION_INSERT_SQL = f"""
          %(validation_graph)s, %(manual_intervention)s)
 """
 
-ENV_PATH = r"C:\Users\KittyGoodridge\OneDrive - elasticStage\Desktop\Repos\Auto_Cal_Tests\.env"
-#"C:\Program Files\AGWProgram\secrets\.env"
+ENV_PATH = r"C:\Program Files\AGWProgram\secrets\.env"
