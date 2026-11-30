@@ -2393,12 +2393,15 @@ def manual_adjust_text(ctx: WorkerContext):
         ctx.log(f"Manual Adjustment Instructions: {instructions}")
     else:
         value = float(instruction)
-        distance = abs(value)
+        distance = round(abs(value), 1)
         turns = _calc_turns(distance)
         direction = "UP" if value > 0 else "DOWN"
+        append = ""
+        if direction == "DOWN":
+            append = "If screw cannot move further downward then diamond is not long enough to achieve a good calibration.\nSTOP PROGRAM and replace diamond with a longer one"
 
         append_maintenance_narrative(f"Headweight screw {direction}", distance)
-        instructions = f"Please shift the head {direction}WARDS by approx. {turns} turns"
+        instructions = f"Please shift the head {direction}WARDS by approx. {turns} turns \n \n {append}"
         ctx.log(f"Requested to move the head {direction}WARDS by {round(distance, 2)}mm, which is approx. {turns} turns")
         ctx.log(f"Manual Adjustment Instructions: {instructions}")
 
