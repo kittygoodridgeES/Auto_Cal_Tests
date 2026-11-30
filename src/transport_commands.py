@@ -11,6 +11,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src.api_requests import APIRequests
 from constants import timeouts
 
+# Results the transport can send back for a command. Compared in lower case.
+SUCCESS_RESULTS = {"success", "succeeded", "complete", "completed", "done"}
+FAILURE_RESULTS = {"failed", "failure", "fail", "error", "rejected", "aborted", "cancelled", "canceled"}
+# Results that mean "still going" - keep waiting without a warning
+PROGRESS_RESULTS = {"accepted", "started", "in_progress", "running", "pending", "queued"}
+
+# Fields the transport might use to say why a command failed
+REASON_KEYS = ("reason", "error", "message", "detail", "description", "fault")
+
+
 class AMQP_Transport:
     def __init__(self, factory_id, slot_id, transport_running, logger):
         load_dotenv()
@@ -41,16 +51,26 @@ class AMQP_Transport:
         )
         return pika.BlockingConnection(parameters)
 
-    def _queue_and_routing_key(self):
+    def _routing_key(self):
         base = f"location.uk.factory.{self.factory_id}.workstation.{self.station}"
         if self.cluster is None:
-            return "auto.new.calibration", f"{base}.#"
-        return "auto.new.calibration.cluster", f"{base}.cluster.{self.cluster}.#"
+            return f"{base}.#"
+        return f"{base}.cluster.{self.cluster}.#"
+
+    @staticmethod
+    def _failure_reason(data: dict) -> str | None:
+        for key in REASON_KEYS:
+            value = data.get(key)
+            if value not in (None, ""):
+                return str(value)
+        return None
 
     def run_command(self, command, stop_event=None, timeout=timeouts.TRANSPORT_TIMEOUT):
         """
         Send `command` ("supply", "flip", ...) to this cutter and block until the
-        transport reports success for it. Raises on failure, timeout, or stop.
+        transport reports a result for it.
+        Returns on success. Raises RuntimeError on a failure result or stop,
+        TimeoutError if no result arrives in time.
         """
         if not self.transport_running:
             raise RuntimeError("Transport is not running; command must be done manually")
@@ -58,8 +78,12 @@ class AMQP_Transport:
         connection = self._connect()
         try:
             channel = connection.channel()
-            queue_name, routing_key = self._queue_and_routing_key()
-            channel.queue_declare(queue=queue_name, auto_delete=True)
+            # A private queue for this call: the broker names it and deletes it when the
+            # connection closes. A shared, fixed-name queue would let two laptops on the same
+            # station take each other's events.
+            queue_name = channel.queue_declare(queue="", exclusive=True,
+                                               auto_delete=True).method.queue
+            routing_key = self._routing_key()
             channel.queue_bind(queue=queue_name, exchange="transport.events",
                                routing_key=routing_key)
             self.logger.info(f"AMQP connected, listening on {routing_key}")
@@ -79,19 +103,36 @@ class AMQP_Transport:
                 if body is None:
                     continue  # nothing arrived in the last second
 
-                data = json.loads(body)["data"]
-                self.logger.info(f"Transport event: cutter {data.get('slot')}, "
-                                 f"command {data.get('command')}, result {data.get('result')}")
+                try:
+                    data = json.loads(body)["data"]
+                except (ValueError, KeyError, TypeError):
+                    self.logger.warning(f"Ignoring unreadable transport message: {body!r}")
+                    continue
 
-                if data.get("command") != command or str(data.get("slot")) != str(self.cutter):
+                if (str(data.get("command")).lower() != command.lower()
+                        or str(data.get("slot")) != str(self.cutter)):
                     continue  # a different cutter or command
 
-                result = data.get("result")
-                if result == "success":
+                # Log the whole event so a failure reason is never lost
+                self.logger.info(f"Transport event for cutter {self.cutter}: {data}")
+
+                result = str(data.get("result", "")).strip().lower()
+                if result in SUCCESS_RESULTS:
                     self.logger.info(f"{command} succeeded on cutter {self.cutter}")
                     return
-                if result == 'failure':
-                    raise RuntimeError(f"{command} failed on cutter {self.cutter}: {result}")
+                if result in FAILURE_RESULTS:
+                    reason = self._failure_reason(data)
+                    message = f"{command} failed on cutter {self.cutter}"
+                    if reason:
+                        message += f": {reason}"
+                    else:
+                        message += f" (transport gave no reason; result '{data.get('result')}')"
+                    self.logger.error(message)
+                    raise RuntimeError(message)
+                if result not in PROGRESS_RESULTS:
+                    # Unknown result: don't hang silently on it
+                    self.logger.warning(f"Unrecognised transport result '{data.get('result')}' "
+                                        f"for {command} on cutter {self.cutter} - still waiting")
         finally:
             if connection.is_open:
                 connection.close()
