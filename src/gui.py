@@ -49,6 +49,9 @@ discs_used = 0
 # Maintenance narrative for records
 maintenance_narrative = ""
 
+#set calibration started as false to begin with
+calibration_started = False
+
 def set_disk_position(new_position: str, logger: logging.Logger):
     """Change disk_position. Moving onto A_side from anything else means a new
     disc has been put in, so discs_used goes up by 1."""
@@ -69,7 +72,7 @@ length_change = None
 
 #load .env file
 env_path = Path(gen.ENV_PATH)
-dotenv.load_dotenv()
+dotenv.load_dotenv(env_path)
 
 #import yaml file for config
 with open("src/config.yaml", "r") as file:
@@ -644,12 +647,20 @@ class WizardApp(tk.Tk):
         self.stop_event.set()
 
         #ensure that cutter is stopped before closing the wizard
-        if self.selection.machine_id is not None:
+        if calibration_started and self._api is not None:
             self.logger.info(f"Stopping cutter on {self.selection.machine_id}")
-            if self._api is not None:
-                if self._api.get("packml_state") != 2:
+            try:
+                if int(self._api.get("packml_state")) != 2:
                     self._api.command("stop")
+            except Exception:
+                self.logger.exception("Could not stop the cutter")
 
+        sel = self.selection
+        if sel is None or not getattr(sel, "machine", None):
+            self.logger.info("Stopped before machine was selected - no database record")
+            self.after(25, self._wait_for_threads, 0)
+            return
+        
         self._post_calibration_record()
         self._post_to_old_db()
 
@@ -2191,7 +2202,10 @@ def choose_after_diamond(ctx: WorkerContext):
     """ After the diamond in the cutter has been confirmed we check whether this is a calibration after a diamond has already been calibrated
     or if this is the first calibration for that cutter
     """
-    global length_change
+    global length_change, calibration_started
+    if not calibration_started:
+        calibration_started = True
+        ctx.log("Cutter taken over for calibration")
 
     first_calibration = False
     change_in_diamond_length = airtable.diamond_length_change(ctx.selection.machine_id)
