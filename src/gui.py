@@ -689,7 +689,7 @@ class WizardApp(tk.Tk):
             password= str(os.getenv("DB_PASSWORD")),
             host= (os.getenv("DB_HOST")),
             port= os.getenv("DB_PORT"),
-            database= str(os.getenv("DB_DATABASE"))
+            database= str(os.getenv("DB_DATABASE")),
             connection_timeout = 10,
 
             )
