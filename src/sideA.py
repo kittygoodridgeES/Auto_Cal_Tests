@@ -349,7 +349,7 @@ class CalibrationSide:
         #rehome the piezo pre calibration
         self.logger.info("Rehoming the piezo motor")
         self.api.set("piezo_cmd_id", 1)
-        time.sleep(30)
+        time.sleep(15)
         self.logger.info("Rehoming the piezo complete")
 
         

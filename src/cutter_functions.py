@@ -82,7 +82,7 @@ def find_default_headweight(api, mqtt, default_piezo_pos):
 
     #rehome the piezo pre calibration
     api.set("piezo_cmd_id", 1)
-    time.sleep(30)
+    time.sleep(15)
 
     #drop head
     api.set("head_ctrl", 1)
@@ -119,7 +119,7 @@ def find_default_headweight(api, mqtt, default_piezo_pos):
     
     #rehome the piezo
     api.set("piezo_cmd_id", 1)
-    time.sleep(30)
+    time.sleep(15)
 
     #reset cutter
     api.command("reset")
