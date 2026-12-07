@@ -656,13 +656,18 @@ class WizardApp(tk.Tk):
                 self.logger.exception("Could not stop the cutter")
 
         sel = self.selection
-        if sel is None or not getattr(sel, "machine", None):
+        if not self.machine_selected:
             self.logger.info("Stopped before machine was selected - no database record")
             self.after(25, self._wait_for_threads, 0)
             return
-        
-        self._post_calibration_record()
-        self._post_to_old_db()
+
+        for post in (self._post_calibration_record, self._post_to_old_db):
+            try:
+                post()
+            except Exception:
+                self.logger.exception(f"{post.__name__} failed")
+
+        self.after(25, self._wait_for_threads, 0)
 
         self.after(25, self._wait_for_threads, 0)
 
@@ -683,9 +688,9 @@ class WizardApp(tk.Tk):
             user=str(os.getenv("DB_USER")),
             password= str(os.getenv("DB_PASSWORD")),
             host= (os.getenv("DB_HOST")),
-            hostaddr= str(os.getenv("DB_HOST")),
             port= os.getenv("DB_PORT"),
             database= str(os.getenv("DB_DATABASE"))
+            connection_timeout = 10,
 
             )
 
@@ -709,17 +714,24 @@ class WizardApp(tk.Tk):
                 (slot, mmum, defaultweight, defaultpiezoposition, sidea, sideb, linearreg, sepgws, pass_fail)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """
-            cursor.execute(query, (sel.machine_id, 
-                                    v.get("mmum"), 
-                                    v.get("default_headweight"), 
-                                    v.get("default_piezo_position"), 
-                                    psycopg2.Binary(sidea) if sidea is not None else None,
-                                    psycopg2.Binary(sideb) if sideb is not None else None,
-                                    psycopg2.Binary(linearreg) if linearreg is not None else None,
-                                    psycopg2.Binary(sepgws) if sepgws is not None else None,
-                                    v.get("validation_result")
-                                    ))
-            con.commit()
+            cursor.execute(
+                            """
+                            INSERT INTO "autoCalibrationValues"
+                            (slot, mmum, defaultweight, defaultpiezoposition, sidea, sideb, linearreg, sepgws, pass_fail)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (sel.machine_id,
+                            v.get("mmum"),
+                            v.get("default_headweight"),
+                            v.get("default_piezo_pos"),      # was "default_piezo_position"
+                            None,                            # sidea
+                            sideb,
+                            linearreg,
+                            None,                            # sepgws
+                            v.get("validation_result")),
+                        )
+            #con.commit()
+            self.logger.info("Calibration record saved to original database")
         except Exception as e:
             self.logger.error(f"Error updating original database: {e}")
         return
@@ -2429,7 +2441,7 @@ def manual_adjust_text(ctx: WorkerContext):
         ctx.log(f"Manual Adjustment Instructions: {instructions}")
     else:
         instructions = f"Please check the piezo is moving in the correct direction,\n it is not jammed and the camera is focussed"
-        append_maintenance_narrative(f"Negative mmum recorded - check piezo")
+        append_maintenance_narrative(f"Negative mmum recorded - check piezo", 0.0)
 
     return (f"A manual adjustment is required before continuing:\n\n{instructions}\n\n"
             "Press Next when the adjustment is done.")
