@@ -40,6 +40,22 @@ from constants import timeouts as timeouts
 from constants import camera_constants as cam_const
 from constants import general as gen
 
+# ---- camera reconnect settings (move into camera_constants if you prefer)
+CAMERA_START_TIMEOUT_S = 15      # wait this long for the first frame of each attempt
+CAMERA_CONNECT_ATTEMPTS = 3      # attempts per connect (start-up, or one reconnect)
+CAMERA_RETRY_DELAY_S = 5         # pause between attempts, gives the camera/driver time to release
+CAMERA_FRAME_TIMEOUT_S = 5       # backup only: Stream already stops after 2 s without a frame;
+                                 # this catches the case where Stream.run() hangs instead
+CAMERA_MAX_RECONNECTS = 3        # reconnects allowed per calibration run before giving up
+CAMERA_MAX_BLIND_S = 30          # max time cutting without a camera; past this the cutter is stopped
+
+# ---- jump-back guard (move into camera_constants if you prefer)
+NEWEST_GROOVE_INNERMOST = True   # newest groove has the smallest radius (matches the "innermost groove" re-scan)
+GROOVE_JUMP_BACK_PX = 15         # TUNE: outward radius jump that means "re-locked onto an older groove".
+                                 # Set to about half the groove pitch in pixels.
+GROOVE_LOST_S = 3                # measuring had started but no valid groove for this long = nothing showing
+
+
 class LatestFrame:
     """Holds only the newest camera frame; written by the camera thread."""
 
@@ -64,6 +80,118 @@ class LatestFrame:
         with self._lock:
             self._new.clear()
             return self._img
+
+
+class CameraRunner:
+    """
+    Runs the manufacturer's blocking Stream.run() in a background thread and
+    can restart it.
+
+    Each attempt gets its OWN stop event. Previously the camera thread set the
+    program's shared stop event when it died, which shut everything down;
+    now a camera failure only ends that attempt, and the caller decides
+    whether to reconnect.
+    """
+
+    def __init__(self, logger, cutter_no, latest,
+                 start_timeout=CAMERA_START_TIMEOUT_S,
+                 max_attempts=CAMERA_CONNECT_ATTEMPTS,
+                 retry_delay_s=CAMERA_RETRY_DELAY_S,
+                 join_timeout=5.0):
+        self.logger = logger
+        self.cutter_no = cutter_no
+        self.latest = latest
+        self.start_timeout = start_timeout
+        self.max_attempts = max_attempts
+        self.retry_delay_s = retry_delay_s
+        self.join_timeout = join_timeout
+        self._thread = None
+        self._stop = None
+        self._errors = []
+        self.last_error = None
+        self.reconnects = 0
+
+    def _run(self, stream, stop, errors):
+        try:
+            stream.run(stop, frame_callback=self.latest.put)
+        except BaseException as e:
+            errors.append(e)
+        finally:
+            stop.set()            # ends this attempt only - not the program
+
+    def alive(self):
+        """True while the current attempt's thread is running and hasn't failed."""
+        return (self._thread is not None and self._thread.is_alive()
+                and not self._stop.is_set() and not self._errors)
+
+    @property
+    def error(self):
+        return self._errors[0] if self._errors else None
+
+    def stop(self):
+        """Stop the current attempt. False if the thread won't exit (camera may still be held)."""
+        if self._thread is None:
+            return True
+        self._stop.set()
+        self._thread.join(timeout=self.join_timeout)
+        if self._thread.is_alive():
+            self.logger.error("Camera thread still running after %.0f s - camera may not be released",
+                              self.join_timeout)
+            return False
+        self._thread = None
+        return True
+
+    def _attempt(self):
+        # a fresh Stream each time, in case a failed one can't be reused
+        stream = Stream(self.logger, self.cutter_no)
+        stop = threading.Event()
+        errors = []
+        self.latest.get(timeout=0)    # drop any frame left over from a previous attempt
+        t = threading.Thread(target=self._run, args=(stream, stop, errors), name="camera", daemon=True)
+        self._thread, self._stop, self._errors = t, stop, errors
+        t.start()
+        got_frame = self.latest.get(timeout=self.start_timeout) is not None
+        return got_frame and not errors and t.is_alive()
+
+    def connect(self, abort=None, max_time_s=None):
+        """
+        Try up to max_attempts times. Returns True once frames are arriving.
+        abort:      event that cancels retrying (e.g. the program's stop event)
+        max_time_s: stop retrying once this much time has passed (an attempt
+                    already in progress can overrun it by up to start_timeout)
+        """
+        t_end = None if max_time_s is None else time.monotonic() + max_time_s
+        for attempt in range(1, self.max_attempts + 1):
+            if abort is not None and abort.is_set():
+                break
+            if not self.stop():        # previous attempt must release the camera first
+                break
+            try:
+                ok = self._attempt()
+            except Exception as e:     # Stream() itself can fail, e.g. camera not found
+                self._errors = [e]
+                ok = False
+            if ok:
+                if attempt > 1:
+                    self.logger.info("Camera connected on attempt %d/%d", attempt, self.max_attempts)
+                return True
+
+            self.last_error = self.error or "no frames"
+            self.logger.warning("Camera connect attempt %d/%d failed: %r",
+                                attempt, self.max_attempts, self.last_error)
+            if attempt == self.max_attempts:
+                break
+            if t_end is not None and time.monotonic() + self.retry_delay_s >= t_end:
+                self.logger.warning("Camera reconnect out of time (%.0f s limit)", max_time_s)
+                break
+            if abort is not None:
+                if abort.wait(self.retry_delay_s):
+                    break
+            else:
+                time.sleep(self.retry_delay_s)
+
+        self.stop()
+        return False
 
 
 class StaleGrooveCheck:
@@ -215,8 +343,7 @@ class CalibrationSide:
 
         stop = self.stop_event
         latest = LatestFrame()
-        stream = Stream(self.logger, cutter_no)
-        camera_error = []
+        camera = CameraRunner(self.logger, cutter_no, latest)
         self.csv_path = None
 
         #rehome the piezo pre calibration
@@ -263,24 +390,10 @@ class CalibrationSide:
                 drop_in_piezo_pos = gen.DEFAULT_DROP_IN_PIEZO_POS
 
 
-        #3. start camera
-        def run_camera():
-            try:
-                stream.run(stop, frame_callback=latest.put)
-            except BaseException as e:
-                camera_error.append(e)
-            finally:
-                stop.set()
-
-        cam_thread = threading.Thread(target=run_camera, name="camera", daemon=True)
-        cam_thread.start()
-
-        # make sure the camera is running before changing anything on the cutter
-        if latest.get(timeout=15) is None or camera_error:
-            stop.set()
-            cam_thread.join(timeout=5)
-            raise RuntimeError(f"Camera did not start "
-                               f"({camera_error[0] if camera_error else 'no frames'!r}) - cutter left unchanged")
+        #3. start camera - retried, and done before changing anything on the cutter
+        if not camera.connect(abort=stop):
+            raise RuntimeError(f"Camera did not start after {camera.max_attempts} attempts "
+                               f"({camera.last_error!r}) - cutter left unchanged")
         self.logger.info("Camera running")
 
         samples = []                      # rows: time, step, piezo_pos, groove, average, width
@@ -378,16 +491,104 @@ class CalibrationSide:
             initial_phase = True              # until the first position finishes measuring (or a heavy-limit hit)
             groove_seen = False               # any groove width seen since the head reached cutting position
             no_groove_bumped = False          # the NO_GROOVE_STEP increase is only done once
-        
+            last_frame_t = time.perf_counter()
+            r_newest = None                   # radius of the newest (innermost) groove seen so far
+            last_valid_t = None               # last time a groove passed the jump-back guard
+            jump_logged = False
+
             while not stop.is_set():
                 frame = latest.get(timeout=0.5)
                 if frame is None:
+                    stalled = time.perf_counter() - last_frame_t > CAMERA_FRAME_TIMEOUT_S
+                    if camera.alive() and not stalled:
+                        continue
+
+                    # ---- camera died or stopped sending frames: reconnect.
+                    #      The piezo is NOT moved while blind, and the groove width is not
+                    #      being checked, so the time allowed is capped by CAMERA_MAX_BLIND_S.
+                    reason = repr(camera.error) if camera.error else (
+                        f"no frames for {CAMERA_FRAME_TIMEOUT_S} s" if stalled else "camera thread ended")
+                    if camera.reconnects >= CAMERA_MAX_RECONNECTS:
+                        raise RuntimeError(f"Camera lost ({reason}) and already reconnected "
+                                           f"{camera.reconnects} times this run - stopping")
+                    camera.reconnects += 1
+                    self.logger.warning("Camera lost at piezo %s (%s) - reconnecting (%d/%d), "
+                                        "cutter keeps running for up to %d s",
+                                        pos, reason, camera.reconnects, CAMERA_MAX_RECONNECTS,
+                                        CAMERA_MAX_BLIND_S)
+                    t_lost = last_frame_t
+                    if not camera.connect(abort=stop, max_time_s=CAMERA_MAX_BLIND_S):
+                        if stop.is_set():
+                            break
+                        raise RuntimeError(f"Camera reconnect failed ({camera.last_error!r}) - stopping")
+
+                    # Carry on where it left off: same step, same samples, same groove lock
+                    # in `mon`. Only the clocks are paused, by pushing them forward by the
+                    # time the camera was down, so blind time doesn't count towards the
+                    # measuring window or the groove timeouts.
+                    now_t = time.perf_counter()
+                    blind = now_t - t_lost
+                    pos_start += blind
+                    if window_end is not None:
+                        window_end += blind
+                    if not groove_seen:
+                        t_head += blind
+                    if last_valid_t is not None:
+                        last_valid_t += blind
+                    last_frame_t = now_t
+                    self.logger.info("Camera reconnected after %.1f s - continuing at piezo %s "
+                                     "on the same groove", blind, pos)
                     continue
+
+                last_frame_t = time.perf_counter()
                 t0 = time.perf_counter()
                 res = mon.update(frame)
                 ms = (time.perf_counter() - t0) * 1000
                 analysed += 1
                 now_t = time.perf_counter()
+
+                # ---- jump-back guard. The newest groove is the innermost, so the measured
+                #      radius should only ever move one way. When the newest groove gets too
+                #      light to find, the monitor can re-lock onto an older groove further
+                #      out: the red line jumps back. That older groove's width is NOT the
+                #      current cut, so treat the frame as "no groove" instead of measuring it.
+                r = mon.r_lock
+                jumped_back = False
+                if res["width"] is not None and r is not None:
+                    if r_newest is None:
+                        outward = 0.0
+                    elif NEWEST_GROOVE_INNERMOST:
+                        outward = r - r_newest    # older grooves are further out
+                    else:
+                        outward = r_newest - r
+                    if outward > GROOVE_JUMP_BACK_PX:
+                        jumped_back = True
+                        res = {**res, "width": None}
+                        mon.recent.clear()        # keep the old groove out of the 5-frame average
+                        if not jump_logged:
+                            self.logger.warning("Groove jumped back %.0f px to an older groove at piezo %s "
+                                                "- ignoring it (newest groove probably too light to see)",
+                                                outward, pos)
+                            jump_logged = True
+                    else:
+                        if r_newest is None:
+                            r_newest = r
+                        else:
+                            r_newest = min(r_newest, r) if NEWEST_GROOVE_INNERMOST else max(r_newest, r)
+                        last_valid_t = now_t
+                        jump_logged = False
+
+                # ---- measuring had started here, but no valid groove since: nothing measurable
+                #      is showing any more (gone too light, or jumped back for too long).
+                #      Finish with the data collected so far; `finally` stops the cutter.
+                if window_end is not None:
+                    since = now_t - max(last_valid_t or pos_start, pos_start)
+                    if since > GROOVE_LOST_S:
+                        self.logger.warning("No valid groove for %.1f s at piezo %s - nothing measurable "
+                                            "showing, finishing with collected data", since, pos)
+                        endflag = True
+                        moving_lighter = moving_heavier = False
+                        break
 
                 width = res["width"]
                 if width is not None:
@@ -481,6 +682,7 @@ class CalibrationSide:
                         self.logger.info("Groove found at piezo %s, measuring for %.1f s", pos, cutter.MEASURE_S)
                     samples.append((round(now_t - t_start, 3), step, pos, res["groove"],
                                     res["average"], res["width"]))
+                    self.stale.add(r)         # was never called before, so the radius check never ran
                 n_here = sum(1 for s in samples if s[1] == step)
 
                 # (only reached after the first position - during it, light widths go heavier above)
@@ -557,7 +759,9 @@ class CalibrationSide:
                     continue
 
                 # ---- display
-                if res["n"] < cam_const.N_AVG:
+                if jumped_back:
+                    reading = "groove lost - ignoring older groove"
+                elif res["n"] < cam_const.N_AVG:
                     reading = "waiting for 5 frames"
                 else:
                     now = "--" if res["width"] is None else f"{res['width']:.1f}"
@@ -582,17 +786,13 @@ class CalibrationSide:
             self.wait_for(lambda: self.api.get("packml_state") == 4, "reset to finish (IDLE)", self.api)
             self.logger.info("Cutter reset")
 
-            cam_thread.join(timeout=5)
-            if cam_thread.is_alive():
-                self.logger.error("Camera thread still running after 5 s - camera may not be released")
+            camera.stop()                     # logs an error if the camera isn't released
             if samples:
                 self.csv_path = self.save_samples(samples)
                 
             #resets the headdrop position to original collected from config before closing
             self.api.set("head_drop_pos", original_head_drop_pos)
 
-        if camera_error:
-            raise SystemExit(f"camera stopped: {camera_error[0]!r}")
         return self.csv_path
 
 

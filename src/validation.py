@@ -53,6 +53,12 @@ BAND_SLACK = 2        # readings either side of GROOVES_PER_BAND a band may span
 
 IGNORED_TARGETS = (45,)         # Targets (um) that are measured and plotted but don't count towards pass/fail
 
+CAMERA_START_TIMEOUT_S = 15      # wait this long for the first frame of each attempt
+CAMERA_CONNECT_ATTEMPTS = 3      # attempts per connect (start-up, or one reconnect)
+CAMERA_RETRY_DELAY_S = 5         # pause between attempts, gives the camera/driver time to release
+PHOTO_FRAME_TIMEOUT_S = 5       # wait this long for a frame when taking each photo
+PHOTO_MAX_RECONNECTS = 3        # camera reconnects allowed per photo before the validation fails
+
 if cutter.PIEZO_GROOVES + SAMPLES_PER_BAND > GROOVES_PER_BAND:
     raise ValueError("Not enough grooves in each band - increase cutter.VALIDATION_S or reduce cutter.PIEZO_GROOVES")
 
@@ -66,7 +72,7 @@ class LatestFrame:
         self._img = None
         self.received = 0
 
-    def put(self, img):
+    def put(self, img):                  # used as Stream.run(frame_callback=...)
         # convert now: gives our own copy, so the camera can safely reuse its buffer
         gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         with self._lock:
@@ -81,6 +87,124 @@ class LatestFrame:
         with self._lock:
             self._new.clear()
             return self._img
+
+
+class CameraRunner:
+    """
+    Runs the manufacturer's blocking Stream.run() in a background thread and
+    can restart it.
+
+    Each attempt gets its OWN stop event. Previously the camera thread set the
+    program's shared stop event when it died, which shut everything down;
+    now a camera failure only ends that attempt, and the caller decides
+    whether to reconnect.
+    """
+
+    def __init__(self, logger, cutter_no, latest,
+                 start_timeout=CAMERA_START_TIMEOUT_S,
+                 max_attempts=CAMERA_CONNECT_ATTEMPTS,
+                 retry_delay_s=CAMERA_RETRY_DELAY_S,
+                 join_timeout=5.0, on_frame=None):
+        self.logger = logger
+        self.on_frame = on_frame          # optional extra callback per frame, e.g. GUI preview
+        self.cutter_no = cutter_no
+        self.latest = latest
+        self.start_timeout = start_timeout
+        self.max_attempts = max_attempts
+        self.retry_delay_s = retry_delay_s
+        self.join_timeout = join_timeout
+        self._thread = None
+        self._stop = None
+        self._errors = []
+        self.last_error = None
+        self.reconnects = 0
+
+    def _frame(self, img):
+        self.latest.put(img)
+        if self.on_frame is not None:
+            self.on_frame(img)
+
+    def _run(self, stream, stop, errors):
+        try:
+            stream.run(stop, frame_callback=self._frame)
+        except BaseException as e:
+            errors.append(e)
+        finally:
+            stop.set()            # ends this attempt only - not the program
+
+    def alive(self):
+        """True while the current attempt's thread is running and hasn't failed."""
+        return (self._thread is not None and self._thread.is_alive()
+                and not self._stop.is_set() and not self._errors)
+
+    @property
+    def error(self):
+        return self._errors[0] if self._errors else None
+
+    def stop(self):
+        """Stop the current attempt. False if the thread won't exit (camera may still be held)."""
+        if self._thread is None:
+            return True
+        self._stop.set()
+        self._thread.join(timeout=self.join_timeout)
+        if self._thread.is_alive():
+            self.logger.error("Camera thread still running after %.0f s - camera may not be released",
+                              self.join_timeout)
+            return False
+        self._thread = None
+        return True
+
+    def _attempt(self):
+        # a fresh Stream each time, in case a failed one can't be reused
+        stream = Stream(self.logger, self.cutter_no)
+        stop = threading.Event()
+        errors = []
+        self.latest.get(timeout=0)    # drop any frame left over from a previous attempt
+        t = threading.Thread(target=self._run, args=(stream, stop, errors), name="camera", daemon=True)
+        self._thread, self._stop, self._errors = t, stop, errors
+        t.start()
+        got_frame = self.latest.get(timeout=self.start_timeout) is not None
+        return got_frame and not errors and t.is_alive()
+
+    def connect(self, abort=None, max_time_s=None):
+        """
+        Try up to max_attempts times. Returns True once frames are arriving.
+        abort:      event that cancels retrying (e.g. the program's stop event)
+        max_time_s: stop retrying once this much time has passed (an attempt
+                    already in progress can overrun it by up to start_timeout)
+        """
+        t_end = None if max_time_s is None else time.monotonic() + max_time_s
+        for attempt in range(1, self.max_attempts + 1):
+            if abort is not None and abort.is_set():
+                break
+            if not self.stop():        # previous attempt must release the camera first
+                break
+            try:
+                ok = self._attempt()
+            except Exception as e:     # Stream() itself can fail, e.g. camera not found
+                self._errors = [e]
+                ok = False
+            if ok:
+                if attempt > 1:
+                    self.logger.info("Camera connected on attempt %d/%d", attempt, self.max_attempts)
+                return True
+
+            self.last_error = self.error or "no frames"
+            self.logger.warning("Camera connect attempt %d/%d failed: %r",
+                                attempt, self.max_attempts, self.last_error)
+            if attempt == self.max_attempts:
+                break
+            if t_end is not None and time.monotonic() + self.retry_delay_s >= t_end:
+                self.logger.warning("Camera reconnect out of time (%.0f s limit)", max_time_s)
+                break
+            if abort is not None:
+                if abort.wait(self.retry_delay_s):
+                    break
+            else:
+                time.sleep(self.retry_delay_s)
+
+        self.stop()
+        return False
 
 
 class ValidationSide:
@@ -140,8 +264,7 @@ class ValidationSide:
         """Returns True (pass), False (fail) or None (stopped before finishing)."""
         stop = self.stop_event
         latest = LatestFrame()
-        stream = Stream(self.logger, cutter_no)
-        camera_error = []
+        camera = CameraRunner(self.logger, cutter_no, latest, on_frame=self._publish)
         self._cutter_running = False
         pass_fail = False
 
@@ -156,36 +279,19 @@ class ValidationSide:
         for w, p in zip(cutter.VALIDATION_WIDTHS, piezo_positions):
             self.logger.info(f"Target {w} um -> piezo {p:.3f}")
 
-        # start the camera
-        def on_frame(img):
-            latest.put(img)
-            self._publish(img)
-
-        def run_camera():
-            try:
-                stream.run(stop, frame_callback=on_frame)
-            except BaseException as e:
-                camera_error.append(e)
-            finally:
-                stop.set()
-
-        cam_thread = threading.Thread(target=run_camera, name="camera", daemon=True)
-        cam_thread.start()
-
-        # make sure the camera is running before changing anything on the cutter
-        if latest.get(timeout=15) is None or camera_error:
-            stop.set()
-            cam_thread.join(timeout=5)
-            raise RuntimeError(f"Camera did not start "
-                               f"({camera_error[0] if camera_error else 'no frames'!r}) "
-                               "- cutter left unchanged")
+        # start the camera - retried, and done before changing anything on the cutter.
+        # The camera has its own stop event, so if it drops out during the cut the
+        # cut carries on; it is reconnected before the photos are taken.
+        if not camera.connect(abort=stop):
+            raise RuntimeError(f"Camera did not start after {camera.max_attempts} attempts "
+                               f"({camera.last_error!r}) - cutter left unchanged")
         self.logger.info("Camera running")
 
         saved_samples = []
         finished = False
         try:
             # make the validation cut and sample with photos
-            self._cut_and_sample(piezo_positions, latest, saved_samples)
+            self._cut_and_sample(piezo_positions, camera, latest, saved_samples)
 
             # iterate through the photo list and perform stationary analysis
             self.logger.info("Analysing the validation photos")
@@ -210,18 +316,14 @@ class ValidationSide:
                     self.logger.info("Cutter stopped during clean-up")
                 except Exception:
                     self.logger.exception("Could not stop the cutter during clean-up")
-            stop.set()                                    # ends the camera thread
-            cam_thread.join(timeout=5)
-            if cam_thread.is_alive():
-                self.logger.error("Camera thread still running after 5 s - camera may not be released")
+            stop.set()                                    # as before: marks the run as ended
+            camera.stop()                                 # logs an error if the camera isn't released
             try:
                 self.api.set("head_drop_pos", original_head_drop_pos)
                 self.logger.info(f"Head drop position restored to {original_head_drop_pos}")
             except Exception:
                 self.logger.exception("Could not restore head drop position")
 
-        if camera_error:
-            raise RuntimeError(f"Camera stopped during validation: {camera_error[0]!r}")
         if not finished:
             self.logger.info("Validation stopped before it finished")
             return None
@@ -296,7 +398,7 @@ class ValidationSide:
         return pass_fail
 
     # --- cutting and photographing --- #
-    def _cut_and_sample(self, piezo_positions, latest, saved_samples):
+    def _cut_and_sample(self, piezo_positions, camera, latest, saved_samples):
         # """Cut each validation band, then photograph the stopped disc.
         # Returns True when done, False if stopped. Raises on errors."""
         api, mqtt, stop = self.api, self.mqtt, self.stop_event
@@ -395,15 +497,44 @@ class ValidationSide:
             self.wait_for(lambda: self._state() == STATE_STOPPED, "cutter to stop after the cut")
             self._cutter_running = False
 
-            #save frame
-            frame = latest.get(timeout=5)
-            if frame is None:
-                raise RuntimeError("No camera frame received")
+            #save frame - reconnects the camera first if it has dropped out
+            frame = self._take_photo(camera, latest, i + 1)
             path = Path(self.log_folder) / f"val_sample_{i+1}.png"
             photos.append(frame)
             cv2.imwrite(str(path), frame)
         self.logger.info("Validation photos taken")
         return
+
+    def _take_photo(self, camera, latest, photo_no):
+        """
+        A fresh frame of the stopped disc. If the camera has dropped out (during
+        the cut or since the last photo), or no frame arrives, reconnect and try
+        again - up to PHOTO_MAX_RECONNECTS times - before giving up.
+        """
+        for attempt in range(PHOTO_MAX_RECONNECTS + 1):
+            if camera.alive():
+                latest.get(timeout=0)         # drop any frame taken before / while the disc stopped
+                frame = latest.get(timeout=PHOTO_FRAME_TIMEOUT_S)
+                if frame is not None:
+                    return frame
+                self.logger.warning("No frame for photo %d within %d s", photo_no, PHOTO_FRAME_TIMEOUT_S)
+                reason = f"no frame within {PHOTO_FRAME_TIMEOUT_S} s"
+            else:
+                reason = repr(camera.error) if camera.error else "camera thread ended"
+
+            if attempt == PHOTO_MAX_RECONNECTS:
+                break
+            self.logger.warning("Camera lost before photo %d (%s) - reconnecting (%d/%d)",
+                                photo_no, reason, attempt + 1, PHOTO_MAX_RECONNECTS)
+            if not camera.connect(abort=self.stop_event):
+                if self.stop_event.is_set():
+                    raise RuntimeError("Stopped while reconnecting the camera")
+                raise RuntimeError(f"Camera reconnect failed before photo {photo_no} "
+                                   f"({camera.last_error!r})")
+            self.logger.info("Camera reconnected - taking photo %d", photo_no)
+
+        raise RuntimeError(f"No camera frame for photo {photo_no} after "
+                           f"{PHOTO_MAX_RECONNECTS} reconnects")
 
     # --- band finding --- #
     def are_any_bumpy(self, width_array, n_bands, tol=5.0, odd_fraction=0.5, agree_fraction=0.75,
