@@ -49,7 +49,7 @@ MODE_SETUP = PACKML_MODES_BY_NAME["ModeSetUp"]
 # the move took.
 GROOVES_PER_BAND = int(round(cutter.VALIDATION_S / cutter.REV_S))        # 10
 SAMPLES_PER_BAND = round(GROOVES_PER_BAND / 2)        # 5 measured grooves per band
-BAND_SLACK = 2        # readings either side of GROOVES_PER_BAND a band may span (missed / extra grooves)
+DROPIN_MAX_READINGS = GROOVES_PER_BAND + 5    # most readings the drop-in plateau may take at the start (after reversing)
 
 IGNORED_TARGETS = (45,)         # Targets (um) that are measured and plotted but don't count towards pass/fail
 
@@ -341,12 +341,13 @@ class ValidationSide:
         Returns True (pass: half or more of the samples used pass) or False (fail). Needs no hardware, so it can be re-run
         on logged widths.
         """
-        # readings run from the last band cut to the first, so the targets are
-        # reversed; the first band cut (VALIDATION_WIDTHS[0], the drop-in band)
-        # is the final block and is ignored
-        val_targets = cutter.VALIDATION_WIDTHS[1:][::-1]
+        # readings run from the last band cut to the first - reverse them so they
+        # are in cut order: drop-in plateau (VALIDATION_WIDTHS[0], ignored) first,
+        # then one band per remaining target. Reading indices in the log and the
+        # plots are in this reversed (cut) order.
+        width_array = [list(w)[::-1] for w in width_array]
+        val_targets = list(cutter.VALIDATION_WIDTHS[1:])
         self.logger.info(f"Validation targets: {val_targets}")
-        n_bands = len(cutter.VALIDATION_WIDTHS)
         all_names = [str(i + 1) for i in range(len(width_array))]
 
         # judge every sample first so the complete plot shows them all
@@ -355,7 +356,7 @@ class ValidationSide:
         self.logger.info(f"Tolerance margin based on mmum: ±{tolerance}um")
 
         # remove a sample that doesn't follow the others before pass/fail
-        bumpy = self.are_any_bumpy(width_array, n_bands=n_bands)
+        bumpy = self.are_any_bumpy(all_results)
         removed = {}
         if bumpy is not None:
             self.logger.info(f"Removing sample {all_names[bumpy]} before pass/fail")
@@ -537,54 +538,25 @@ class ValidationSide:
                            f"{PHOTO_MAX_RECONNECTS} reconnects")
 
     # --- band finding --- #
-    def are_any_bumpy(self, width_array, n_bands, tol=5.0, odd_fraction=0.5, agree_fraction=0.75,
-                      **segment_kwargs):
+    def are_any_bumpy(self, all_results, tol=5.0, odd_fraction=0.5, agree_fraction=0.75):
         """
-        Overlay all the samples where every one of them is in a plateau and find
-        a sample that doesn't follow the same pattern as the others.
+        Find one sample whose band means don't follow the other samples.
 
-        1. Split each sample into `n_bands` bands with segment_bands and keep only
-           the reading indices that are inside a band on *every* sample. Each
-           continuous run of these indices is one overlaid plateau.
-        2. On each overlaid plateau, take each sample's median and compare it to
-           the median of the other samples -> that sample's offset there.
-        3. A sample is bumpy if
-             - its offset is bigger than `tol` on at least `odd_fraction` of the
-               overlaid plateaus, and
-             - the other samples agree with each other (all within `tol` of their
-               own median) on at least `agree_fraction` of the overlaid plateaus.
-           The second condition stops a 2-vs-2 split, or samples that are all
-           scattered, from blaming one sample.
+        For each band, each sample's mean is compared to the median of the other
+        samples' means. A sample is bumpy if
+          - it is more than `tol` away on at least `odd_fraction` of the bands, and
+          - the other samples agree with each other (all within `tol`) on at
+            least `agree_fraction` of the bands (so a 2-vs-2 split blames no one).
 
-        Assumes reading index i is the same groove in every sample.
-
-        Returns the index of the bumpy sample in width_array, or None.
+        all_results : {sample_index: (passed, results)} from check_all_sides.
+        Returns the index of the bumpy sample, or None.
         """
-        arrays = [np.asarray(s, dtype=float) for s in width_array]
-        n = len(arrays)
+        n = len(all_results)
         if n < 3:
             self.logger.info("Fewer than 3 samples - cannot tell which one is bumpy.")
             return None
-        length = min(len(a) for a in arrays)
+        levels = np.array([[b["mean"] for b in all_results[i][1]] for i in range(n)])
 
-        # 1. overlay: readings that are in a plateau on every sample
-        in_all = np.ones(length, dtype=bool)
-        for a in arrays:
-            mask = np.zeros(length, dtype=bool)
-            for s, e in self.segment_bands(a, n_bands, **segment_kwargs):
-                mask[s:min(e, length)] = True
-            in_all &= mask
-        idx = np.flatnonzero(in_all)
-        if idx.size == 0:
-            self.logger.warning("No readings where all samples are in a plateau - bumpy check skipped.")
-            return None
-        runs = np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1)
-        segments = [(int(r[0]), int(r[-1]) + 1) for r in runs]
-
-        # 2. level of each sample on each overlaid plateau
-        levels = np.array([[np.median(a[s:e]) for s, e in segments] for a in arrays])
-
-        # 3. each sample vs the others
         candidates = []
         for i in range(n):
             others = np.delete(levels, i, axis=0)
@@ -592,8 +564,8 @@ class ValidationSide:
             offsets = levels[i] - ref
             off_frac = np.mean(np.abs(offsets) > tol)
             agree_frac = np.mean(np.all(np.abs(others - ref) <= tol, axis=0))
-            self.logger.info(f"Sample {i + 1} offset from others per plateau: "
-                             f"{np.round(offsets, 2).tolist()}")
+            self.logger.info(f"Sample {i + 1} offset from others per band: "
+                             f"{np.round(offsets, 1).tolist()}")
             if off_frac >= odd_fraction and agree_frac >= agree_fraction:
                 candidates.append(i)
 
@@ -602,101 +574,53 @@ class ValidationSide:
             return candidates[0]
         if len(candidates) > 1:
             self.logger.warning("More than one sample looks bumpy ("
-                                + ", ".join(str(i + 1) for i in candidates)
-                                + ") - none removed.")
+                                + ", ".join(str(i + 1) for i in candidates) + ") - none removed.")
         else:
             self.logger.info("No bumpy sample found.")
         return None
 
-    def segment_bands(self, values, n_bands, pitch=GROOVES_PER_BAND, slack=BAND_SLACK,
-                      min_size=3, edge_tol=3.0, min_keep=3):
+    def segment_bands(self, values, n_measured, pitch=GROOVES_PER_BAND,
+                      max_dropin=DROPIN_MAX_READINGS, edge_tol=3.0, min_keep=3):
         """
-        Split `values` into exactly `n_bands` consecutive bands - every band is
-        assumed to be present, however noisy it is.
+        Find the measured bands in one sample's readings.
 
-        Band lengths are constrained by the known groove count per band:
-          - inner bands span pitch +/- slack readings (pitch = VALIDATION_S / REV_S)
-          - the first band (last cut, ends at the stop) spans min_size..pitch+slack
-          - the final band (drop-in band, ignored) takes whatever readings remain
-        Within those limits the split points are chosen to make each band as flat
-        as possible (least absolute deviation from each band's median), so a big
-        ramp between two bands can no longer steal a band from a small step.
+        `values` must be in CUT ORDER (the photo readings reversed):
+          drop-in plateau (~pitch readings, ignored)
+          -> n_measured bands of exactly `pitch` readings each
+          -> the last band, which runs on while the cutter stops, so it takes
+             whatever readings are left.
 
-        Then transition readings are trimmed off each end of a band: a reading is
-        trimmed only if it is more than `edge_tol` from the band's median AND lies
-        towards the neighbouring band (i.e. it is on the ramp between the two).
-        Readings that sit on the far side (overshoot / settling) are kept, so they
-        count towards the band mean. At least `min_keep` readings are always kept.
+        Every band is `pitch` grooves long (the band timer starts as the piezo move
+        is asked for), so the only unknown is where the drop-in plateau ends. Each
+        possible end is tried and the one that makes the bands flattest is kept.
 
-        pitch=None removes the length constraint on inner bands.
+        Readings more than `edge_tol` from a band's median are then trimmed off
+        its ends (the piezo transition); at least `min_keep` are always kept.
 
-        Returns a list of n_bands (start, end) index pairs, end exclusive.
+        Returns n_measured (start, end) index pairs, end exclusive.
         """
         v = np.asarray(values, dtype=float)
-        n = len(v)
-        if n_bands < 1:
-            raise ValueError("n_bands must be at least 1")
-        if pitch:
-            lo, hi = max(min_size, pitch - slack), pitch + slack
-        else:
-            lo, hi = min_size, n
+        last_start = min(max_dropin, len(v) - (n_measured - 1) * pitch - min_keep)
+        if last_start < 1:
+            raise ValueError(f"Only {len(v)} readings - too few for {n_measured} bands of "
+                             f"{pitch} - check the photo / groove detection")
 
-        def length_ok(k, length):
-            if length < min_size:
-                return False
-            if k == n_bands:          # final band: whatever is left
-                return True
-            if k == 1:                # last band cut: may be cut short by the stop / image edge
-                return length <= hi
-            return lo <= length <= hi
+        def cost(start):
+            edges = [start + k * pitch for k in range(n_measured)] + [len(v)]
+            return sum(float(np.sum(np.abs(v[s:e] - np.median(v[s:e]))))
+                       for s, e in zip(edges, edges[1:]))
 
-        def cost(i, j):
-            b = v[i:j]
-            return float(np.sum(np.abs(b - np.median(b))))
-
-        # best[k][j]: lowest cost of splitting v[:j] into k bands
-        inf = float("inf")
-        best = np.full((n_bands + 1, n + 1), inf)
-        prev = np.zeros((n_bands + 1, n + 1), dtype=int)
-        best[0][0] = 0.0
-        for k in range(1, n_bands + 1):
-            ends = [n] if k == n_bands else range(1, n + 1)
-            for j in ends:
-                for i in range(j):
-                    if best[k - 1][i] == inf or not length_ok(k, j - i):
-                        continue
-                    c = best[k - 1][i] + cost(i, j)
-                    if c < best[k][j]:
-                        best[k][j], prev[k][j] = c, i
-        if best[n_bands][n] == inf:
-            raise ValueError(f"{n} readings can't be split into {n_bands} bands of "
-                             f"{lo}-{hi} readings - check the photo / groove detection")
-
-        cuts, j = [], n
-        for k in range(n_bands, 0, -1):
-            i = prev[k][j]
-            cuts.append((int(i), int(j)))
-            j = i
-        cuts.reverse()
-
-        # trim transition readings (on the ramp towards a neighbour) off each band
-        levels = [float(np.median(v[s:e])) for s, e in cuts]
-
-        def is_transition(x, m, neighbour):
-            d = x - m
-            if abs(d) <= edge_tol:
-                return False
-            return neighbour is None or np.sign(d) == np.sign(neighbour - m)
+        start = min(range(1, last_start + 1), key=cost)
 
         bands = []
-        for k, (s, e) in enumerate(cuts):
-            before = levels[k - 1] if k > 0 else None
-            after = levels[k + 1] if k + 1 < len(cuts) else None
+        for k in range(n_measured):
+            s = start + k * pitch
+            e = s + pitch if k < n_measured - 1 else len(v)
             while e - s > min_keep:
                 m = float(np.median(v[s:e]))
-                if is_transition(v[s], m, before):
+                if abs(v[s] - m) > edge_tol:
                     s += 1
-                elif is_transition(v[e - 1], m, after):
+                elif abs(v[e - 1] - m) > edge_tol:
                     e -= 1
                 else:
                     break
@@ -704,12 +628,11 @@ class ValidationSide:
         return bands
 
     # --- pass / fail --- #
-    def check_against_targets(self, values, targets, tolerance, drop_last=True,
+    def check_against_targets(self, values, targets, tolerance,
                               average=True, **segment_kwargs):
         """
-        Split `values` into one band per target (plus the final block when
-        `drop_last`, which is then ignored) and check band i against targets[i].
-        Every band is assumed to be present, so band i always lines up with targets[i].
+        `values` in cut order (reversed readings). Find one band per target after
+        the drop-in plateau and check band i against targets[i].
 
         average : if True (default), a band passes when the mean of its readings
                   is within `tolerance` of the target. Its readings are then all
@@ -719,8 +642,7 @@ class ValidationSide:
         Returns (all_passed, results) with one dict per target.
         """
         values = np.asarray(values, dtype=float)
-        n_bands = len(targets) + (1 if drop_last else 0)
-        bands = self.segment_bands(values, n_bands, **segment_kwargs)[:len(targets)]
+        bands = self.segment_bands(values, len(targets), **segment_kwargs)
 
         results = []
         for i, ((s, e), target) in enumerate(zip(bands, targets)):
@@ -874,7 +796,7 @@ class ValidationSide:
             Patch(color="tab:blue", alpha=0.15, label=f"±{tolerance:g} tolerance"),
             Line2D([], [], marker="o", ls="", color="tab:green", label="Band mean within tolerance"),
             Line2D([], [], marker="o", ls="", color="tab:red", label="Band mean out of tolerance"),
-            Line2D([], [], marker="o", ls="", color="lightgrey", label="Ignored (transition / final block)"),
+            Line2D([], [], marker="o", ls="", color="lightgrey", label="Ignored (drop-in / transition)"),
         ]
         fig.legend(handles=handles, loc="lower center", ncol=3, frameon=False)
         if title:
