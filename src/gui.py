@@ -575,6 +575,18 @@ class WizardApp(tk.Tk):
             next_target="transition",
             button_text="OK",
             pass_message="Default headweight set and config applied. Press Next to continue.",
+            fail_target=lambda ctx: "diamond_too_long" if ctx.values.get("diamond_too_long") else None,
+        )
+
+        # Page 5.6: diamond too long - calibration can't continue (FINISH closes the wizard)
+        self.pages["diamond_too_long"] = InfoPage(
+            self.container, self,
+            title="Diamond Too Long",
+            body="The default headweight at the default piezo position is greater than 50 g.\n\n"
+                 "The diamond is too long for this cutter.\n\n"
+                 "Please change the diamond and log it, then run the calibration again.\n\n"
+                 "Press Finish to close.",
+            next_target=None,
         )
 
         # Page 6: switch over. Gets the disc ready for the next run based on disk_position,
@@ -2331,12 +2343,18 @@ def measure_and_set_headweight(ctx: WorkerContext) -> bool:
     ctx.values["default_piezo_pos"] = default_piezo_pos
     config_list = find_default_headweight(api, mqtt, default_piezo_pos)
 
-    if not config_list[0]:
+    if not config_list[0] and config_list[2] is not None:
         ctx.values["shim_required"] = True
         ctx.values["shim_headweight"] = config_list[1]
         ctx.values["shim_piezo_pos"] = config_list[2]
         ctx.logger.warning(f"Load cell shim required: headweight {config_list[1]}, "
                            f"piezo pos {config_list[2]} - config not changed")
+        return False
+    elif not config_list[0] and config_list[2] is None:
+        ctx.logger.warning("Default headweight at the default piezo position is greater than 50g\n"
+                           "Diamond is likely too long for cutter")
+        ctx.values["diamond_too_long"] = True
+        append_maintenance_narrative("Diamond too long - headweight over 50g at default piezo position", 0.0)
         return False
 
     ctx.values["default_headweight"] = config_list[1]
@@ -2371,6 +2389,9 @@ def measure_and_set_headweight(ctx: WorkerContext) -> bool:
 def choose_after_headweight(ctx: WorkerContext):
     """After the default headweight calculation: load cell shim page if the headweight
     couldn't be set at the default groove width, otherwise straight to the switch over."""
+    if ctx.values.get("diamond_too_long"):
+        ctx.log("Diamond too long for cutter - calibration cannot continue")
+        return "diamond_too_long"
     if ctx.values.get("shim_required"):
         ctx.log("Load cell shim required before continuing")
         return "LoadCellShim"
