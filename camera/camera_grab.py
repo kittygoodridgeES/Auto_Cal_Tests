@@ -25,16 +25,56 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 """
 import sys
+import threading
+import time
 from typing import Optional
 from queue import Queue, Empty, Full
 
 from vmbpy import *
+import cv2
 import ast
 from pathlib import Path
 
 # All frames will either be recorded in this format, or transformed to it before being displayed
 opencv_display_format = PixelFormat.Bgr8
 BASE_DIR = Path(__file__).resolve().parent
+
+
+# ---- Keep the Vimba system open for the whole program ----------------------
+# VmbSystem is reference counted: Vimba is only shut down when the LAST
+# `with VmbSystem.get_instance()` block exits. Without a long-lived holder,
+# every camera attempt starts Vimba up and shuts it down again, which is slow
+# (transport layer start-up / USB teardown) and is the least reliable part of
+# reconnecting. Call open_vimba() once at start-up and close_vimba() on exit;
+# Stream.run() still uses its own `with` block, so it works without them too.
+_vimba_lock = threading.Lock()
+_vimba_held = False
+
+
+def open_vimba(logger=None):
+    """Start Vimba once and keep it running until close_vimba()."""
+    global _vimba_held
+    with _vimba_lock:
+        if not _vimba_held:
+            VmbSystem.get_instance().__enter__()
+            _vimba_held = True
+            if logger:
+                logger.info("Vimba system started")
+
+
+def close_vimba(logger=None):
+    """Release the hold from open_vimba(). Vimba shuts down once no stream is using it."""
+    global _vimba_held
+    with _vimba_lock:
+        if _vimba_held:
+            _vimba_held = False
+            try:
+                VmbSystem.get_instance().__exit__(None, None, None)
+                if logger:
+                    logger.info("Vimba system released")
+            except Exception:
+                if logger:
+                    logger.exception("Error releasing Vimba system")
 
 
 class CameraSetup:
@@ -222,7 +262,13 @@ class Handler:
             else:
                 display = frame.convert_pixel_format(opencv_display_format)
 
+            # as_opencv_image() is a view onto the frame buffer, which the camera
+            # reuses as soon as the frame is re-queued below - so it must be copied.
+            # Converting to grayscale makes that copy (a third of the size), and
+            # LatestFrame.put() then has nothing left to convert.
             image = display.as_opencv_image()
+            image = (cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3
+                     else image.copy())
 
             try:
                 # Do not block the VmbPy callback if analysis falls behind.
@@ -248,6 +294,7 @@ class Handler:
 
 class Stream:
     FRAME_TIMEOUT_SECONDS = 2.0
+    STOP_POLL_SECONDS = 0.2       # how often the stop event is checked while waiting for a frame
 
     def __init__(self, logger, cutter_no):
         self.logger = logger
@@ -288,10 +335,17 @@ class Stream:
             with VmbSystem.get_instance():
                 with self.c.get_camera(self.cam_id) as cam:
                     self.logger.info("Camera opened: %s", cam.get_id())
+                    # Set-up can't be interrupted, so check for a stop between steps
+                    if stop_event.is_set():
+                        return
                     self.c.setup_camera(cam)
                     self.logger.info("Camera setup complete")
+                    if stop_event.is_set():
+                        return
                     self.c.setup_pixel_format(cam)
                     self.logger.info("Camera pixel format setup complete")
+                    if stop_event.is_set():
+                        return
 
                     handler = Handler(self.logger)
                     streaming_started = False
@@ -304,16 +358,21 @@ class Stream:
                         streaming_started = True
                         self.logger.info("Camera streaming started")
 
+                        last_frame = time.monotonic()
                         while not stop_event.is_set():
+                            # Wait in short steps so a stop request is seen quickly,
+                            # and time the frame timeout ourselves.
                             try:
-                                img = handler.get_image(
-                                    timeout=self.FRAME_TIMEOUT_SECONDS
-                                )
-                            except Empty as exc:
-                                raise RuntimeError(
-                                    "No complete camera frame received for "
-                                    f"{self.FRAME_TIMEOUT_SECONDS:.1f} seconds"
-                                ) from exc
+                                img = handler.get_image(timeout=self.STOP_POLL_SECONDS)
+                            except Empty:
+                                waited = time.monotonic() - last_frame
+                                if waited > self.FRAME_TIMEOUT_SECONDS:
+                                    raise RuntimeError(
+                                        "No complete camera frame received for "
+                                        f"{self.FRAME_TIMEOUT_SECONDS:.1f} seconds"
+                                    )
+                                continue
+                            last_frame = time.monotonic()
 
                             if img is None or getattr(img, "size", 0) == 0:
                                 raise RuntimeError(
@@ -336,6 +395,8 @@ class Stream:
                                 self.logger.exception(
                                     "Error while stopping camera stream"
                                 )
+                    # leaving `with cam` closes the camera
+            self.logger.info("Camera released")
 
         except Exception:
             self.logger.exception(

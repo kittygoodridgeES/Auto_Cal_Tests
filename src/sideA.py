@@ -97,8 +97,9 @@ class CameraRunner:
                  start_timeout=CAMERA_START_TIMEOUT_S,
                  max_attempts=CAMERA_CONNECT_ATTEMPTS,
                  retry_delay_s=CAMERA_RETRY_DELAY_S,
-                 join_timeout=5.0):
+                 join_timeout=5.0, on_frame=None):
         self.logger = logger
+        self.on_frame = on_frame          # optional extra callback per frame, e.g. GUI preview
         self.cutter_no = cutter_no
         self.latest = latest
         self.start_timeout = start_timeout
@@ -111,9 +112,17 @@ class CameraRunner:
         self.last_error = None
         self.reconnects = 0
 
+    def _frame(self, img):
+        self.latest.put(img)
+        if self.on_frame is not None:
+            try:
+                self.on_frame(img)
+            except Exception:
+                self.logger.exception("Camera preview failed")
+
     def _run(self, stream, stop, errors):
         try:
-            stream.run(stop, frame_callback=self.latest.put)
+            stream.run(stop, frame_callback=self._frame)
         except BaseException as e:
             errors.append(e)
         finally:
@@ -279,6 +288,8 @@ class CalibrationSide:
         self.new_drop_in = new_drop_in
         self.frame_sink = frame_sink      # called with each annotated BGR frame for display
         self.stale = StaleGrooveCheck(self.logger)
+        self._preview_text = None         # live feed text while not measuring; None while measuring
+        self._last_preview = 0.0
 
 
     def save_samples(self, samples):
@@ -306,6 +317,45 @@ class CalibrationSide:
         cv2.putText(disp, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
         if self.frame_sink is not None:
             self.frame_sink(disp)
+
+    def show_plain(self, frame, text):
+        """Display a frame with a status line only - nothing is measured."""
+        if self.frame_sink is None:
+            return
+        s = min(1.0, 1280 / frame.shape[1])
+        small = cv2.resize(frame, None, fx=s, fy=s) if s < 1 else frame
+        disp = cv2.cvtColor(small, cv2.COLOR_GRAY2BGR) if small.ndim == 2 else small.copy()
+        cv2.putText(disp, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 255), 2)
+        self.frame_sink(disp)
+
+    def set_preview(self, text):
+        """Show the live camera feed with `text` while not measuring, or pass None
+        while measuring (the measuring loop then draws the annotated frames)."""
+        self._preview_text = text
+
+    def _preview(self, img):
+        """Camera-thread callback: displays frames (about 10 a second) while a
+        preview text is set. Doesn't touch the frames the measuring loop reads."""
+        text = self._preview_text
+        if text is None or self.frame_sink is None:
+            return
+        now = time.monotonic()
+        if now - self._last_preview < 0.1:
+            return
+        self._last_preview = now
+        self.show_plain(img, text)
+
+    def run_showing(self, text, fn=None, seconds=0.0):
+        """
+        Run fn() (e.g. a piezo move, which blocks), then wait `seconds`, with the
+        live feed showing `text`. Grooves are not measured during this.
+        """
+        self.set_preview(text)
+        if fn is not None:
+            fn()
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not self.stop_event.is_set():
+            time.sleep(min(0.05, max(end - time.monotonic(), 0.0)))
 
     def calculate_drop_in_pos(self, default_piezo_pos, grams_per_micron, default_groove_width, change_in_diamond_length):
         """
@@ -343,7 +393,8 @@ class CalibrationSide:
 
         stop = self.stop_event
         latest = LatestFrame()
-        camera = CameraRunner(self.logger, cutter_no, latest)
+        camera = CameraRunner(self.logger, cutter_no, latest, join_timeout=15.0,
+                              on_frame=self._preview)
         self.csv_path = None
 
         #rehome the piezo pre calibration
@@ -395,6 +446,7 @@ class CalibrationSide:
             raise RuntimeError(f"Camera did not start after {camera.max_attempts} attempts "
                                f"({camera.last_error!r}) - cutter left unchanged")
         self.logger.info("Camera running")
+        self.set_preview("preparing cutter - not measuring")   # live feed from here on
 
         samples = []                      # rows: time, step, piezo_pos, groove, average, width
 
@@ -429,10 +481,12 @@ class CalibrationSide:
 
                 # move piezo to starting position post cut
             self.logger.info(f"Moving piezo to starting position: {round(drop_in_piezo_pos, 2)}")
-            move_piezo(self.api, self.mqtt, drop_in_piezo_pos)
+            self.run_showing(f"moving piezo to {drop_in_piezo_pos:.2f} - not measuring",
+                             lambda: move_piezo(self.api, self.mqtt, drop_in_piezo_pos))
             self.logger.info(f"Piezo moved to starting pos")
 
                 #start the cutter
+            self.set_preview("cutter starting - not measuring")
             self.api.command("start")
             self.logger.info("Starting cutter")
 
@@ -447,18 +501,21 @@ class CalibrationSide:
             while float(self.mqtt.monitor("head_pos")) > cutter.DROPIN_PITCH:
                 if stop.is_set():
                     return
-                time.sleep(0.1)
+                self.run_showing("waiting for head to reach cutting position",
+                                 seconds=0.1)   # same 0.1 s polling as before
             self.logger.info("Head has reached cutting position")
             t_head = time.perf_counter()      # start of the NO_GROOVE_S window
 
 
             # check if piezo is at the correct starting position, if not move it there
-            move_piezo(self.api, self.mqtt, drop_in_piezo_pos)
+            self.run_showing(f"moving piezo to {drop_in_piezo_pos:.2f} - not measuring",
+                             lambda: move_piezo(self.api, self.mqtt, drop_in_piezo_pos))
             self.logger.info(f"(2) Piezo moved to starting pos")
 
             #4. start analysis
                 #wait for cut to reach the camera
-            time.sleep(cutter.DELAY_CUT_TO_FRAME)
+            self.run_showing("waiting for the cut to reach the camera - not measuring",
+                             seconds=cutter.DELAY_CUT_TO_FRAME)
                 #start analysis of frames
             if cutter_no[0:1] == "1":
                 i = 0
@@ -471,12 +528,18 @@ class CalibrationSide:
             t_start = time.perf_counter()
 
             def move_and_wait(api, mqtt, pos):
-                """Move the piezo, wait DELAY_CUT_TO_FRAME, then start fresh at the new position."""
+                """Move the piezo, wait DELAY_CUT_TO_FRAME, then start fresh at the new position.
+                The camera feed keeps being displayed meanwhile, but nothing is measured."""
+                nonlocal last_frame_t
                 self.logger.info("moving piezo to %s", pos)
-                move_piezo(api, mqtt, pos)
-                time.sleep(cutter.DELAY_CUT_TO_FRAME)
+                self.run_showing(f"moving piezo to {pos:.2f} - not measuring",
+                                 lambda: move_piezo(api, mqtt, pos))
+                self.run_showing(f"piezo {pos:.2f}: waiting for the cut to reach the camera",
+                                 seconds=cutter.DELAY_CUT_TO_FRAME)
                 latest.get(timeout=0)         # drop the frame captured before/while moving
                 mon.recent.clear()            # 5-frame average only uses frames after the move
+                last_frame_t = time.perf_counter()   # time spent moving isn't a camera stall
+                self.set_preview(None)        # measuring again: the loop draws the frames
                 return time.perf_counter()    # time we arrived at this position + MEASURE_S
                 
             pos = round(float(self.mqtt.monitor("piezo_actual")), 2)
@@ -496,6 +559,7 @@ class CalibrationSide:
             last_valid_t = None               # last time a groove passed the jump-back guard
             jump_logged = False
 
+            self.set_preview(None)            # measuring from here: the loop draws the frames
             while not stop.is_set():
                 frame = latest.get(timeout=0.5)
                 if frame is None:
@@ -675,6 +739,25 @@ class CalibrationSide:
                     continue                  # don't record the too-light frame
 
                 
+                # ---- unsafe light groove (after the first position): stop the cutter straight
+                #      away and finish with the data collected so far. Logged once; the light
+                #      frame isn't recorded, and an unfinished step at this position is dropped.
+                if width is not None and width < cutter.MIN_SAFE_GW:
+                    self.logger.warning("Unsafe light groove width %.1f um at piezo %s - stopping the "
+                                        "cutter and finishing with the data collected so far", width, pos)
+                    try:
+                        self.api.command("stop")   # at once; `finally` waits for it to stop
+                    except Exception:
+                        self.logger.exception("Could not send stop - `finally` will retry")
+                    n_partial = sum(1 for s in samples if s[1] == step)
+                    if 0 < n_partial < cutter.MIN_SAMPLES:
+                        samples = [s for s in samples if s[1] != step]
+                        self.logger.info("Dropped %d samples from the unfinished step at piezo %s",
+                                         n_partial, pos)
+                    endflag = True
+                    moving_lighter = moving_heavier = False
+                    break
+
                 # ---- record; the measuring clock only starts once a groove is being measured
                 if res["n"] == cam_const.N_AVG and res["width"] is not None:
                     if window_end is None:
@@ -684,17 +767,6 @@ class CalibrationSide:
                                     res["average"], res["width"]))
                     self.stale.add(r)         # was never called before, so the radius check never ran
                 n_here = sum(1 for s in samples if s[1] == step)
-
-                # (only reached after the first position - during it, light widths go heavier above)
-                if res["width"] is not None:
-                    if res["width"] < cutter.MIN_SAFE_GW:
-                        self.logger.warning(f"Cutting is at an unsafe light groove width: {res['width']}")
-                        moving_lighter = False
-                        endflag = True
-                        #immediately stop cutter
-                        self.api.command("stop")
-                        self.wait_for(lambda: self.api.get("packml_state") == 2, "cutter to stop", self.api)
-
 
                 if window_end is None:
                     if now_t - pos_start > timeouts.GROOVE_TIMEOUT_S:
@@ -775,6 +847,7 @@ class CalibrationSide:
         except KeyboardInterrupt:
             pass
         finally:
+            self.set_preview("stopping cutter - not measuring")
             stop.set()
             self.api.command("stop")
             self.wait_for(lambda: self.api.get("packml_state") == 2, "cutter stopped", self.api)

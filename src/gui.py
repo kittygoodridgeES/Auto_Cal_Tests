@@ -31,6 +31,7 @@ from src.sideA import CalibrationSide
 from src.linear_analysis_sideA import LinearAnalysis
 from src.cutter_functions import find_default_headweight
 from src.validation import ValidationSide
+from camera.camera_grab import open_vimba, close_vimba
 
 # ===== import constants  ===== #
 from constants import gui_presentation as gui
@@ -324,6 +325,7 @@ class WizardApp(tk.Tk):
     def __init__(self, logger):
         super().__init__()
         self.logger = logger
+        open_vimba(self.logger)          # keep Vimba running for the whole program (faster, cleaner camera reconnects)
         self.selection = Selection()
         self.answers: dict[str, bool] = {}
         self.values: dict = {}
@@ -681,8 +683,6 @@ class WizardApp(tk.Tk):
 
         self.after(25, self._wait_for_threads, 0)
 
-        self.after(25, self._wait_for_threads, 0)
-
     def read_image_bytes(self, path, logger: logging.Logger) -> bytes | None:
         """Contents of the image at path, or None if there's no file there."""
         if path is None:
@@ -812,6 +812,7 @@ class WizardApp(tk.Tk):
             cv2.destroyAllWindows()
         except Exception:
             pass
+        close_vimba(self.logger)
         self.destroy()
 
 
@@ -1099,6 +1100,7 @@ class InfoPage(BasePage):
         self.image_side = image_side
         self._pil_images, self._photos, self.image_labels = [], [], []
         self._resize_job = None
+        self._last_size = None          # (w, h) the images were last sized for
 
         container = ttk.Frame(self.content)
         container.pack(expand=True, fill="both")
@@ -1149,6 +1151,7 @@ class InfoPage(BasePage):
                 self.app.logger.exception(f"Could not load image {path}")
                 self._pil_images.append(None)
                 label.configure(text=f"[image not found: {Path(path).name}]")
+        self._last_size = None         # new images: always size them once
         self._on_configure(None)       # size them once the layout has settled
 
     def _on_configure(self, _event):
@@ -1161,23 +1164,29 @@ class InfoPage(BasePage):
         if not self._pil_images:
             return
         self.update_idletasks()
+        # Sizes come from the page and the text, which don't change when the image
+        # does - so setting a new image can't trigger another resize (feedback loop)
         if self.image_side == "right":
             # Text is beside the images, so they can use the full height
             available_h = max(self.content.winfo_height() - 40, self.MIN_IMAGE_HEIGHT)
-            available_w = (self.images_frame.winfo_width()
-                           or self.content.winfo_width() - self.body_label.winfo_width() - 40)
+            available_w = self.content.winfo_width() - self.body_label.winfo_width() - 60
         else:
             available_h = max(self.content.winfo_height() - self.body_label.winfo_height() - 60,
                               self.MIN_IMAGE_HEIGHT)
-            available_w = self.images_frame.winfo_width() or self.content.winfo_width()
+            available_w = self.content.winfo_width()
         per_image_w = max(available_w // len(self._pil_images), 100)
+
+        size = (per_image_w, available_h)
+        if size == self._last_size:
+            return                     # nothing changed - stops the resize loop
+        self._last_size = size
 
         self._photos = []
         for label, pil_img in zip(self.image_labels, self._pil_images):
             if pil_img is None:
                 continue
             img = pil_img.copy()
-            img.thumbnail((per_image_w, available_h))
+            img.thumbnail(size)
             photo = ImageTk.PhotoImage(img)
             self._photos.append(photo)
             label.configure(image=photo, text="")
@@ -2280,7 +2289,8 @@ def run1_worker(ctx: WorkerContext):
 
         # Results from any earlier run no longer apply
     for key in ("side_a_csv", "mmum", "y_int", "manual_adj_req",
-                "manual_ajd_instr", "analysis_error"):
+                "manual_ajd_instr", "analysis_error",
+                "diamond_too_long", "shim_required", "shim_headweight", "shim_piezo_pos"):
         ctx.values.pop(key, None)
     cal_stop = threading.Event()
 
@@ -2322,8 +2332,9 @@ def run1_worker(ctx: WorkerContext):
         fit, adjustments = la.run_analysis()
 
         manual_req, shift = adjustments[0], adjustments[1]
-        ctx.values["mmum"] = fit["gradient"]
-        ctx.values["y_int"] = fit["intercept"]
+        # plain floats: numpy floats break the old-database insert (np.float64(...) in the SQL)
+        ctx.values["mmum"] = float(fit["gradient"])
+        ctx.values["y_int"] = float(fit["intercept"])
         ctx.values["manual_adj_req"] = manual_req
         ctx.values["manual_ajd_instr"] = shift
 
@@ -2360,13 +2371,14 @@ def measure_and_set_headweight(ctx: WorkerContext) -> bool:
     ctx.values["shim_required"] = False
     ctx.values["shim_headweight"] = None
     ctx.values["shim_piezo_pos"] = None
+    ctx.values["diamond_too_long"] = False
 
     api = ctx.get_api()
     mqtt = ctx.get_mqtt()
 
     mmum = float(ctx.values["mmum"])
     y_int = float(ctx.values["y_int"])
-    default_piezo_pos = round(((mmum * cutter.DEFAULT_GW) + y_int), 2)
+    default_piezo_pos = round(float(mmum * cutter.DEFAULT_GW + y_int), 2)
     ctx.values["default_piezo_pos"] = default_piezo_pos
     config_list = find_default_headweight(api, mqtt, default_piezo_pos)
 
@@ -2384,7 +2396,7 @@ def measure_and_set_headweight(ctx: WorkerContext) -> bool:
         append_maintenance_narrative("Diamond too long - headweight over 50g at default piezo position", 0.0)
         return False
 
-    ctx.values["default_headweight"] = config_list[1]
+    ctx.values["default_headweight"] = float(config_list[1])
 
     data = {
         "HEAD_DROP_AND_CALIBRATION_CFG_DEFAULT_WEIGHT": float(config_list[1]),

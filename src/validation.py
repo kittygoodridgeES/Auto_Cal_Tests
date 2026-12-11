@@ -264,7 +264,8 @@ class ValidationSide:
         """Returns True (pass), False (fail) or None (stopped before finishing)."""
         stop = self.stop_event
         latest = LatestFrame()
-        camera = CameraRunner(self.logger, cutter_no, latest, on_frame=self._publish)
+        camera = CameraRunner(self.logger, cutter_no, latest, on_frame=self._publish,
+                              join_timeout=15.0)
         self._cutter_running = False
         pass_fail = False
 
