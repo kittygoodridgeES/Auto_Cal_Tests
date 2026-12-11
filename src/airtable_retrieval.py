@@ -3,6 +3,7 @@ from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
+from constants import general as gen
 
 
 class AirtableReader:
@@ -14,7 +15,6 @@ class AirtableReader:
     Curring head tracking: "Heads in Production"
     """
 
-    BASE_URL = "https://api.airtable.com/v0"
 
     def __init__(self, tables: dict[str, str], timeout: float = 10.0):
         """
@@ -108,7 +108,7 @@ class AirtableReader:
     def get_record(self, table: str, record_id: str) -> dict:
         """Return the full record dict: {'id', 'createdTime', 'fields'}."""
         base_id = self._base_for(table)
-        url = f"{self.BASE_URL}/{base_id}/{quote(table, safe='')}/{record_id}"
+        url = f"{gen.BASE_URL}/{base_id}/{quote(table, safe='')}/{record_id}"
         resp = self.session.get(url, timeout=self.timeout)
 
         if resp.status_code == 404:

@@ -12,7 +12,9 @@ Groove widths and land widths from a single frame.
                at each cross-section along the grooves (NaN where not measured)
 
 Each groove edge is placed at the steepest point of the land-to-groove drop,
-so no calibration between groove sizes is needed. The only number used is
+so no calibration between groove sizes is needed. The search is limited to
+the land side of the groove, so the shelf part-way down the wall of wide
+grooves can't be taken as the edge. The only number used is
 the pixel size.
 """
 
@@ -101,13 +103,24 @@ def _grooves_in_section(P, j):
         prof = np.nanmean(blk[idx[0]:idx[-1] + 1], 1)
     q = cv2.GaussianBlur(np.nan_to_num(prof, nan=1.0).reshape(-1, 1).astype(np.float32), (1, 0), 0.7).ravel()
     d = np.gradient(q)
-    below = (q < 0.85).astype(int)                    # finds grooves; edges placed below
+    below = (q < cam_const.DETECT_LEVEL).astype(int)            # finds grooves; edges placed below
     starts = np.flatnonzero(np.diff(below) == 1)
     ends = np.flatnonzero(np.diff(below) == -1)
 
-    def steepest(i, sign):                            # sub-pixel steepest point near i
-        lo, hi = max(i - 3, 1), min(i + 4, len(d) - 2)
-        k = lo + int(np.argmax(sign * d[lo:hi + 1]))
+    def land_edge(i, outward, sign):
+        """Steepest point of the land -> groove step. i is the last sample inside
+        the groove (below DETECT_LEVEL); outward is -1 (inner edge) or +1 (outer edge).
+        Only searches between the groove and the land, so a shoulder/shelf inside
+        the groove wall can't be picked instead of the land step."""
+        j = i
+        for _ in range(cam_const.MAX_WALK):                     # walk out to the land
+            n = j + outward
+            if n < 1 or n > len(q) - 2 or q[j] >= cam_const.EDGE_LEVEL or q[n] < q[j]:
+                break
+            j = n
+        a, b = sorted((j, j - outward * cam_const.EDGE_WINDOW))  # from the land back towards the groove
+        a, b = max(a, 1), min(b, len(d) - 2)
+        k = a + int(np.argmax(sign * d[a:b + 1]))
         y0, y1, y2 = d[k - 1], d[k], d[k + 1]
         den = y0 - 2 * y1 + y2
         return k + (0.5 * (y0 - y2) / den if den != 0 else 0.0)
@@ -117,7 +130,7 @@ def _grooves_in_section(P, j):
         e = ends[ends > a]
         if len(e) == 0:
             break
-        l, r = steepest(a, -1), steepest(e[0], +1)
+        l, r = land_edge(a + 1, -1, -1), land_edge(e[0], +1, +1)
         if l > 2 and r < len(q) - 3 and (r - l) > 2:   # skip grooves cut off by the frame
             out.append((l + idx[0], r + idx[0]))
     return np.array(out, float).reshape(-1, 2)

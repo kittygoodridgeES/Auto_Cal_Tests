@@ -709,7 +709,13 @@ class WizardApp(tk.Tk):
         con.autocommit = True
         return con
 
+    
+
     def _post_to_old_db(self):
+
+        def _to_float(x):
+            return float(x) if x is not None else None
+        
         sel, v = self.selection, self.values
         sidea = None
         sepgws = None
@@ -727,21 +733,21 @@ class WizardApp(tk.Tk):
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """
             cursor.execute(
-                            """
-                            INSERT INTO "autoCalibrationValues"
-                            (slot, mmum, defaultweight, defaultpiezoposition, sidea, sideb, linearreg, sepgws, pass_fail)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            """,
-                            (sel.machine_id,
-                            v.get("mmum"),
-                            v.get("default_headweight"),
-                            v.get("default_piezo_pos"),      # was "default_piezo_position"
-                            None,                            # sidea
-                            sideb,
-                            linearreg,
-                            None,                            # sepgws
-                            v.get("validation_result")),
-                        )
+                """
+                INSERT INTO "autoCalibrationValues"
+                (slot, mmum, defaultweight, defaultpiezoposition, sidea, sideb, linearreg, sepgws, pass_fail)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (sel.machine_id,
+                 _to_float(v.get("mmum")),
+                 _to_float(v.get("default_headweight")),
+                 _to_float(v.get("default_piezo_pos")),
+                 None,                            # sidea
+                 sideb,
+                 linearreg,
+                 None,                            # sepgws
+                 v.get("validation_result")),
+            )
             #con.commit()
             self.logger.info("Calibration record saved to original database")
         except Exception as e:
@@ -2029,13 +2035,15 @@ class RepeatCheckPage(BasePage):
     def __init__(self, parent, app, title, body, action, next_target, button_text="OK",
                  pass_message="Complete. Press Next to continue.",
                  fail_message="Still not within range. Follow the updated instructions "
-                              "and press OK again."):
+                              "and press OK again.",
+                              fail_target=None):
         super().__init__(parent, app, title=title)
         self.body_source = body
         self.action = action
         self.next_target = next_target
         self.pass_message = pass_message
         self.fail_message = fail_message
+        self.fail_target = fail_target
         self._passed = False
         self._running = False
 
@@ -2113,11 +2121,30 @@ class RepeatCheckPage(BasePage):
         elif ok:
             self._passed = True
             self.status_label.configure(text=self.pass_message, fg=gui.COLOR_SUCCESS)
-            self.set_next_enabled(True)        # OK stays disabled; the step is done
+            self.set_next_enabled(True)
         else:
-            self._refresh_body()               # show the new readings
+            # A failure that can't be fixed by repeating the step goes to its own page
+            target = self._resolve_fail_target()
+            if target is not None:
+                self.app.show_page(target)
+                return
+            self._refresh_body()
             self.status_label.configure(text=self.fail_message, fg=gui.COLOR_DANGER)
             self._set_button(True)
+
+    def _resolve_fail_target(self):
+        if self.fail_target is None:
+            return None
+        try:
+            ctx = self.app.make_context()
+            target = self.fail_target(ctx) if callable(self.fail_target) else self.fail_target
+        except Exception:
+            self.app.logger.exception("Could not decide the fail page")
+            return None
+        if target is not None and target not in self.app.pages:
+            self.app.logger.error(f"fail_target returned unknown page '{target}'")
+            return None
+        return target
 
     def on_next(self):
         if self._passed:
@@ -2432,13 +2459,10 @@ def choose_after_calibration(ctx: WorkerContext):
     return "dataCalcs"
 
 
-TURNS_OFFSET = 1      # back off so we don't shift too far into the elastic limit (out of the linear range)
-MIN_TURNS = 0.25
-
 def _calc_turns(distance_mm: float) -> float:
     turns = math.floor(distance_mm / cutter.SCREW_PITCH * 4 + 0.5) / 4  # round to nearest 0.25
-    turns -= TURNS_OFFSET
-    return max(turns, MIN_TURNS)  # never ask for 0 (or negative) turns
+    turns -= gen.TURNS_OFFSET
+    return max(turns, gen.MIN_TURNS)  # never ask for 0 (or negative) turns
 
 
 def manual_adjust_text(ctx: WorkerContext):
